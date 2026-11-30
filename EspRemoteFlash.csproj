@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Web SDK de co Kestrel (WebSocket) + WinForms cho icon khay. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>EspRemoteFlash</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.IO.Ports" Version="8.0.0" />
+    <EmbeddedResource Include="web\index.html" LogicalName="index.html" />
+    <Compile Remove="android\**" />
+    <Content Remove="sketches\**;build\**;android\**" />
+    <None Remove="sketches\**;build\**;android\**" />
+  </ItemGroup>
+
+</Project>

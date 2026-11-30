@@ -1,0 +1,130 @@
+using System.Collections.Concurrent;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+
+namespace EspRemoteFlash;
+
+/// <summary>
+/// Quan ly cac client WebSocket (dien thoai / trang web).
+/// Giu 500 tin gan nhat de client vao sau (hoac mat mang roi vao lai) van thay log cu.
+///
+/// Giao thuc JSON:
+///   PC -> client: {t:"line"|"sys"|"tx"|"build", s, ts}
+///                 {t:"status", port, open, baud, clients, uploading, sketches:[...]}
+///   client -> PC: {t:"send", s} | {t:"upload", sketch}
+/// </summary>
+sealed class Hub
+{
+    const int HistoryMax = 500;
+
+    readonly ConcurrentDictionary<Guid, Channel<string>> _clients = new();
+    readonly LinkedList<string> _history = new();
+    readonly object _historyLock = new();
+
+    public int ClientCount => _clients.Count;
+    public event Action? ClientsChanged;
+
+    /// <summary>Gui 1 dong xuong ESP; tra false neu khong gui duoc.</summary>
+    public Func<string, bool>? OnSend { get; set; }
+    public Func<object>? StatusProvider { get; set; }
+    /// <summary>Client bam Nap: ten sketch trong thu muc sketches\.</summary>
+    public Action<string?>? OnUpload { get; set; }
+
+    static long Now => DateTimeOffset.Now.ToUnixTimeMilliseconds();
+
+    public void PublishLine(string s) => Publish(new { t = "line", s, ts = Now });
+    public void PublishSys(string s) => Publish(new { t = "sys", s, ts = Now });
+    public void PublishBuild(string s) => Publish(new { t = "build", s, ts = Now });
+    public void PublishStatus() { if (StatusProvider != null) Publish(StatusProvider(), keep: false); }
+
+    void Publish(object msg, bool keep = true)
+    {
+        var json = JsonSerializer.Serialize(msg);
+        if (keep)
+            lock (_historyLock)
+            {
+                _history.AddLast(json);
+                if (_history.Count > HistoryMax) _history.RemoveFirst();
+            }
+        foreach (var ch in _clients.Values) ch.Writer.TryWrite(json);
+    }
+
+    public async Task HandleAsync(WebSocket ws, CancellationToken ct)
+    {
+        var id = Guid.NewGuid();
+        // Hang doi rieng moi client: dien thoai mang cham thi bo tin cu, khong lam nghen ca app.
+        var queue = Channel.CreateBounded<string>(new BoundedChannelOptions(2000) { FullMode = BoundedChannelFullMode.DropOldest });
+
+        string[] backlog;
+        lock (_historyLock) backlog = _history.ToArray();
+        foreach (var json in backlog) queue.Writer.TryWrite(json);
+
+        _clients[id] = queue;
+        ClientsChanged?.Invoke();
+        PublishStatus();
+
+        var sender = Task.Run(async () =>
+        {
+            try
+            {
+                await foreach (var json in queue.Reader.ReadAllAsync(ct))
+                    await ws.SendAsync(Encoding.UTF8.GetBytes(json), WebSocketMessageType.Text, true, ct);
+            }
+            catch { }
+        });
+
+        try
+        {
+            var buf = new byte[8192];
+            var msg = new MemoryStream();
+            while (ws.State == WebSocketState.Open)
+            {
+                var r = await ws.ReceiveAsync(buf, ct);
+                if (r.MessageType == WebSocketMessageType.Close) break;
+                msg.Write(buf, 0, r.Count);
+                if (!r.EndOfMessage) continue;
+                HandleClientMessage(Encoding.UTF8.GetString(msg.ToArray()), queue);
+                msg.SetLength(0);
+            }
+        }
+        catch { }
+        finally
+        {
+            _clients.TryRemove(id, out _);
+            queue.Writer.TryComplete();
+            ClientsChanged?.Invoke();
+            PublishStatus();
+            try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None); } catch { }
+            await sender;
+        }
+    }
+
+    void HandleClientMessage(string text, Channel<string> self)
+    {
+        string? t = null, s = null, sketch = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            t = doc.RootElement.GetProperty("t").GetString();
+            s = doc.RootElement.TryGetProperty("s", out var sv) ? sv.GetString() : null;
+            sketch = doc.RootElement.TryGetProperty("sketch", out var kv) ? kv.GetString() : null;
+        }
+        catch { return; }
+
+        if (t == "upload")
+        {
+            OnUpload?.Invoke(sketch);
+            return;
+        }
+
+        if (t == "send" && s != null)
+        {
+            if (OnSend?.Invoke(s) == true)
+                Publish(new { t = "tx", s, ts = Now });   // moi client deu thay lenh vua gui
+            else
+                self.Writer.TryWrite(JsonSerializer.Serialize(new { t = "sys", s = "Cổng COM chưa mở, chưa gửi được", ts = Now }));
+        }
+    }
+}
