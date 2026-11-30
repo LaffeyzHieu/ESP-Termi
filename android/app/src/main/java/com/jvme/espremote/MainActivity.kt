@@ -1,7 +1,9 @@
 package com.jvme.espremote
 
+import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -184,6 +186,10 @@ fun CodePane(vm: EspViewModel) {
     }
     // Mo sketch khac khi dang co thay doi chua luu -> hoi truoc.
     fun guarded(action: () -> Unit) { if (ed.dirty) confirm = "Bỏ thay đổi chưa lưu của ${ed.name}?" to action else action() }
+    // Bam Back khi con thay doi chua luu: hoi truoc khi thoat app (thoat la mat het).
+    BackHandler(enabled = ed.dirty) {
+        confirm = "Thoát mà chưa lưu ${ed.name}?" to { (ctx as? Activity)?.finish() }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
