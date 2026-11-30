@@ -46,7 +46,7 @@ sealed class TrayApp : ApplicationContext
         bool open = _rt.Bridge.IsOpen;
         string port = _rt.Bridge.CurrentPort ?? "chưa có cổng";
         string status = _rt.Uploader.Busy
-            ? $"{port} · đang nạp code · {_rt.Hub.ClientCount} client"
+            ? $"{port} · {(_rt.Uploader.Task == "compile" ? "đang kiểm tra code" : "đang nạp code")} · {_rt.Hub.ClientCount} client"
             : $"{port} · {(open ? "đang mở" : "chưa mở")} · {_rt.Hub.ClientCount} client";
         _icon.Icon = open ? _iconOn : _iconOff;
         _icon.Text = ("EspRemoteFlash\n" + status)[..Math.Min(63, 15 + status.Length)];

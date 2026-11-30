@@ -9,6 +9,9 @@ Nạp code và xem Serial Monitor của ESP32 **từ điện thoại**, PC làm 
 - **Serial Monitor từ xa**: log ESP đẩy lên điện thoại, gửi lệnh ngược xuống ESP.
 - **Nạp từ xa**: PC nhả cổng COM → `arduino-cli compile --upload` → mở lại cổng, log compile/nạp về điện thoại.
 - **Sửa code trên điện thoại**: sketch nhiều file (`.ino` + `.h/.cpp`, cả `src/`), thêm/xoá/nhập file, "Lưu + Nạp".
+- **Báo lỗi compile**: "Kiểm tra" (compile không nạp, không cần ESP) → dòng lỗi tô đỏ, chạm lỗi để nhảy tới đúng file/dòng/cột.
+- **Editor cho màn nhỏ**: số dòng, tô màu C/C++, thanh phím `{ } ( ) ; " < > #…`, gợi ý snippet (`#in` → `#include <…>`,
+  `if` → `if (…) { }`, `Serial.pr…`) và tự đóng ngoặc — bấm **space** để chọn gợi ý đang sáng. Ô soạn tắt Telex/VNI của bàn phím.
 - **Mã PIN 6 số** cho mọi kết nối không phải từ chính PC (sai 5 lần → khoá IP 60 giây).
 
 ## Thư mục

@@ -60,7 +60,7 @@ sealed class Runtime : IAsyncDisposable
         hub.StatusProvider = () => new
         {
             t = "status", port = bridge.CurrentPort, open = bridge.IsOpen, baud = bridge.Baud,
-            clients = hub.ClientCount, uploading = uploader.Busy, sketches = uploader.ListSketches(),
+            clients = hub.ClientCount, uploading = uploader.Task == "upload", task = uploader.Task, sketches = uploader.ListSketches(),
         };
         bridge.Line += hub.PublishLine;
         bridge.Sys += hub.PublishSys;
@@ -130,7 +130,9 @@ sealed class Runtime : IAsyncDisposable
                     hub.PublishSys($"Đã lưu sketch '{name}' ({list.Count} file)");
                     hub.PublishStatus(); // danh sach sketch co the vua them ten moi
                     if (root.TryGetProperty("upload", out var u) && u.ValueKind == System.Text.Json.JsonValueKind.True)
-                        uploader.Request(name);
+                        uploader.Request(name, upload: true);
+                    else if (root.TryGetProperty("compile", out var c2) && c2.ValueKind == System.Text.Json.JsonValueKind.True)
+                        uploader.Request(name, upload: false);
                 }
                 return new { t = "sketch.saved", name, ok = err == null, error = err };
         }

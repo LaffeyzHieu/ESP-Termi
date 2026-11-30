@@ -34,6 +34,7 @@ static class SelfTest
         var sys = new List<string>();
         var all = new List<string>();
         var replies = new List<JsonElement>();   // tra loi rieng: sketch / sketch.saved
+        var diags = new List<JsonElement>();     // loi compile: diag / diag.done
         var gate = new object();
 
         // Doc nen ca tin (ghep nhieu frame): huy ReceiveAsync giua chung se lam ClientWebSocket dong luon.
@@ -60,6 +61,7 @@ static class SelfTest
                         if (t == "line") lines.Add(s ?? "");
                         if (t == "sys") sys.Add(s ?? "");
                         if (t is "sketch" or "sketch.saved") replies.Add(root);
+                        if (t is "diag" or "diag.done") diags.Add(root);
                     }
                 }
             }
@@ -115,6 +117,26 @@ static class SelfTest
         var badName = await Request(new { t = "sketch.save", name = "..\\x", files });
         Check(badName?.GetProperty("ok").GetBoolean() == false, "Chặn tên sketch '..\\x'");
         try { Directory.Delete(Path.Combine(rt.Uploader.SketchDir, tmp), true); } catch { }
+
+        // --- Loi compile: sketch co y sai o .ino (dong 4) va bad.cpp (dong 2) -> dung file + dong. Khong can ESP. ---
+        const string errSk = "ZzSelftestErr";
+        var errFiles = new[]
+        {
+            new { path = errSk + ".ino", content = "#include \"bad.h\"\nvoid setup() {}\nvoid loop() {\n  int x = ;\n}\n" },
+            new { path = "bad.h", content = "#pragma once\nint util();\n" },
+            new { path = "bad.cpp", content = "#include \"bad.h\"\nint util() { return chuaKhaiBao; }\n" },
+        };
+        int dmark; lock (gate) dmark = diags.Count;
+        var es = await Request(new { t = "sketch.save", name = errSk, files = errFiles, compile = true });
+        Check(es?.GetProperty("ok").GetBoolean() == true, "Lưu + Kiểm tra sketch có lỗi");
+        bool done = await WaitFor(() => diags.Skip(dmark).Any(d => d.GetProperty("t").GetString() == "diag.done"), 300_000);
+        List<(string? File, int Line, string? Msg)> found;
+        lock (gate) found = diags.Skip(dmark).Where(d => d.GetProperty("t").GetString() == "diag")
+            .Select(d => (d.GetProperty("file").GetString(), d.GetProperty("line").GetInt32(), d.GetProperty("msg").GetString())).ToList();
+        foreach (var f in found) Console.WriteLine($"INFO  lỗi: {f.File}:{f.Line} {f.Msg}");
+        Check(done && found.Any(f => f.File == errSk + ".ino" && f.Line == 4), "Báo lỗi đúng file .ino, dòng 4");
+        Check(found.Any(f => f.File == "bad.cpp" && f.Line == 2 && f.Msg!.Contains("chuaKhaiBao")), "Báo lỗi đúng file bad.cpp, dòng 2");
+        try { Directory.Delete(Path.Combine(rt.Uploader.SketchDir, errSk), true); } catch { }
 
         Check(await WaitFor(() => lines.Count >= 3, 8000), $"Nhận log serial từ ESP ({lines.Count} dòng)");
 

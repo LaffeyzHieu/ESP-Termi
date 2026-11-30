@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
@@ -13,6 +14,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -71,12 +75,14 @@ class MainActivity : ComponentActivity() {
     private val vm: EspViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Edge-to-edge: can de biet ban phim dang hien hay da dong tren Android cu (10/11).
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         // Cho test qua adb: am start ... --es url http://x:8765 --es pin 123456 --es open Sketch
         intent.getStringExtra("sketch")?.let { vm.sketch = it }
         intent.getStringExtra("pin")?.let { vm.pin = it }
         intent.getStringExtra("url")?.let { if (!vm.wantConnected) { vm.url = it; vm.connect() } }
-        intent.getStringExtra("open")?.let { name -> vm.showCode = true; window.decorView.postDelayed({ vm.editor.open(name) }, 2500) }
+        intent.getStringExtra("open")?.let { name -> vm.showCode = true; vm.openWhenConnected = name }
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) { Screen(vm) }
@@ -141,6 +147,7 @@ fun ControlPane(vm: EspViewModel) {
                         "sys" -> Color(0xFF378ADD)
                         "tx" -> Color(0xFFBA7517)
                         "build" -> Color(0xFF888780)
+                        "diag" -> MaterialTheme.colorScheme.error
                         else -> MaterialTheme.colorScheme.onSurface
                     },
                 )
@@ -181,6 +188,7 @@ fun CodePane(vm: EspViewModel) {
     var menu by remember { mutableStateOf(false) }
     var ask by remember { mutableStateOf<Ask?>(null) }
     var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    var editing by remember { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) ed.import(ctx.contentResolver, uris)
     }
@@ -208,29 +216,44 @@ fun CodePane(vm: EspViewModel) {
                 }
             }
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = { picker.launch(arrayOf("*/*")) }) { Text("Nhập file") }
+            TextButton(onClick = { picker.launch(arrayOf("*/*")) }) { Text("Nhập") }
+            TextButton(
+                onClick = { ed.current?.let { f -> confirm = "Xoá file ${f.path}?" to { ed.removeCurrent() } } },
+                enabled = ed.current != null && ed.current?.path != ed.mainPath,
+            ) { Text("Xoá") }
         }
 
-        // Cac file trong sketch: cuon ngang khi nhieu file.
+        // Cac file trong sketch: cuon ngang khi nhieu file; file co loi hien so loi mau do.
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ed.files.forEachIndexed { i, f ->
-                FilterChip(i == ed.index, { ed.index = i }, { Text(f.path, fontSize = 12.sp) })
+                val errs = ed.diags.count { it.file == f.path && it.error }
+                FilterChip(
+                    i == ed.index, { ed.select(i) },
+                    { Text(f.path + if (errs > 0) " ($errs)" else "", fontSize = 12.sp, color = if (errs > 0) MaterialTheme.colorScheme.error else Color.Unspecified) },
+                )
             }
             if (ed.name.isNotEmpty())
                 FilterChip(false, { ask = Ask("Thêm file", "vd config.h, wifi.cpp, src/util.h") { ed.addFile(it.trim()) } }, { Text("＋") })
         }
 
-        Editor(ed, Modifier.weight(1f).fillMaxWidth())
+        CodeEditor(ed, Modifier.weight(1f).fillMaxWidth()) { editing = it }
+        DiagList(ed)
 
-        Text(ed.message, fontSize = 12.sp, maxLines = 2, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(
-                onClick = { ed.current?.let { f -> confirm = "Xoá file ${f.path}?" to { ed.removeCurrent()?.let { /* file chinh: bo qua */ } } } },
-                enabled = ed.current != null && ed.current?.path != ed.mainPath,
-            ) { Text("Xoá file") }
-            Spacer(Modifier.weight(1f))
-            OutlinedButton(onClick = { ed.save(false) }, enabled = ed.name.isNotEmpty() && !ed.busy) { Text("Lưu") }
-            Button(onClick = { ed.save(true) }, enabled = ed.name.isNotEmpty() && !ed.busy && !vm.uploading) { Text("Lưu + Nạp") }
+        // Chi khi ban phim dang hien moi thay nut bam bang thanh phim tat (dong ban phim -> nut hien lai du o soan con focus).
+        @OptIn(ExperimentalLayoutApi::class)
+        val imeVisible = WindowInsets.isImeVisible
+        if (editing && imeVisible) {
+            // Dang go: thay nut bam bang goi y + phim tat de khong chiem cho tren man nho.
+            KeyBar(ed)
+        } else {
+            Text(ed.message, fontSize = 12.sp, maxLines = 2, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                val can = ed.name.isNotEmpty() && !ed.busy && !vm.uploading && !vm.compiling
+                OutlinedButton(onClick = { ed.save(false) }, enabled = ed.name.isNotEmpty() && !ed.busy) { Text("Lưu") }
+                OutlinedButton(onClick = { ed.save(upload = false, compile = true) }, enabled = can) { Text(if (vm.compiling) "Đang kiểm tra…" else "Kiểm tra") }
+                Spacer(Modifier.weight(1f))
+                Button(onClick = { ed.save(true) }, enabled = can) { Text("Lưu + Nạp") }
+            }
         }
     }
 
@@ -263,29 +286,3 @@ fun CodePane(vm: EspViewModel) {
     }
 }
 
-/** O soan code: chu mono, khong tu xuong dong (cuon ngang) cho de doc code tren man nho. */
-@Composable
-fun Editor(ed: SketchEditor, modifier: Modifier) {
-    val f = ed.current
-    val color = MaterialTheme.colorScheme.onSurface
-    BoxWithConstraints(
-        modifier.border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), RoundedCornerShape(8.dp))
-    ) {
-        val minW = maxWidth
-        val minH = maxHeight
-        Box(Modifier.verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())) {
-            if (f == null) {
-                Text("Chưa mở file nào", Modifier.padding(12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
-                BasicTextField(
-                    value = f.content,
-                    onValueChange = ed::edit,
-                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = color),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii),
-                    modifier = Modifier.widthIn(min = minW).heightIn(min = minH).padding(10.dp),
-                )
-            }
-        }
-    }
-}

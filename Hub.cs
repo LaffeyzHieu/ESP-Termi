@@ -12,10 +12,11 @@ namespace EspRemoteFlash;
 ///
 /// Giao thuc JSON:
 ///   PC -> client: {t:"line"|"sys"|"tx"|"build", s, ts}
-///                 {t:"status", port, open, baud, clients, uploading, sketches:[...]}
-///   client -> PC: {t:"send", s} | {t:"upload", sketch}
-///                 {t:"sketch.get", name}                       -> {t:"sketch", name, files:[{path, content}]}
-///                 {t:"sketch.save", name, files:[...], upload}  -> {t:"sketch.saved", name, ok, error}
+///                 {t:"status", port, open, baud, clients, uploading, task:"upload"|"compile"|null, sketches:[...]}
+///                 {t:"diag.clear", sketch} {t:"diag", sketch, file, line, col, sev, msg} {t:"diag.done", sketch, ok, errors, task}
+///   client -> PC: {t:"send", s} | {t:"upload", sketch} | {t:"compile", sketch}
+///                 {t:"sketch.get", name}                                -> {t:"sketch", name, files:[{path, content}]}
+///                 {t:"sketch.save", name, files:[...], upload, compile}  -> {t:"sketch.saved", name, ok, error}
 /// </summary>
 sealed class Hub
 {
@@ -31,21 +32,35 @@ sealed class Hub
     /// <summary>Gui 1 dong xuong ESP; tra false neu khong gui duoc.</summary>
     public Func<string, bool>? OnSend { get; set; }
     public Func<object>? StatusProvider { get; set; }
-    /// <summary>Client bam Nap: ten sketch trong thu muc sketches\.</summary>
-    public Action<string?>? OnUpload { get; set; }
+    /// <summary>Client bam Nap (upload=true) hoac Kiem tra (upload=false): ten sketch trong thu muc sketches\.</summary>
+    public Action<string?, bool>? OnUpload { get; set; }
     /// <summary>Yeu cau "sketch.*": tra ve object gui lai rieng cho client do (null = khong tra loi).</summary>
     public Func<string, JsonElement, object?>? OnRequest { get; set; }
 
     const int MaxMessageBytes = 4 * 1024 * 1024;
 
-    static long Now => DateTimeOffset.Now.ToUnixTimeMilliseconds();
+    static long _lastTs;
+    /// <summary>
+    /// Moc thoi gian (ms) TANG DAN NGHIEM NGAT: client loc tin da thay bang ts, nen 2 tin cung 1 ms
+    /// (vd loat loi compile) khong duoc trung ts, neu khong se bi bo mat.
+    /// </summary>
+    public static long Now
+    {
+        get
+        {
+            long now = DateTimeOffset.Now.ToUnixTimeMilliseconds(), last, next;
+            do { last = Interlocked.Read(ref _lastTs); next = Math.Max(now, last + 1); }
+            while (Interlocked.CompareExchange(ref _lastTs, next, last) != last);
+            return next;
+        }
+    }
 
     public void PublishLine(string s) => Publish(new { t = "line", s, ts = Now });
     public void PublishSys(string s) => Publish(new { t = "sys", s, ts = Now });
     public void PublishBuild(string s) => Publish(new { t = "build", s, ts = Now });
     public void PublishStatus() { if (StatusProvider != null) Publish(StatusProvider(), keep: false); }
 
-    void Publish(object msg, bool keep = true)
+    public void Publish(object msg, bool keep = true)
     {
         var json = JsonSerializer.Serialize(msg);
         if (keep)
@@ -132,9 +147,9 @@ sealed class Hub
             return;
         }
 
-        if (t == "upload")
+        if (t is "upload" or "compile")
         {
-            OnUpload?.Invoke(sketch);
+            OnUpload?.Invoke(sketch, t == "upload");
             return;
         }
 

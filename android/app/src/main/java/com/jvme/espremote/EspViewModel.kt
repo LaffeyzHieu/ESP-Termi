@@ -45,11 +45,15 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var uploading by mutableStateOf(false)
         private set
+    var compiling by mutableStateOf(false)
+        private set
     val log = mutableStateListOf<LogLine>()
     /** Ten cac sketch dang co trong thu muc sketches\ tren PC. */
     var sketches by mutableStateOf(listOf<String>())
         private set
     var showCode by mutableStateOf(false)
+    /** Sketch can mo ngay khi ket noi xong (hook test qua adb: --es open Ten). */
+    var openWhenConnected: String? = null
     val editor = SketchEditor(::sendJson)
 
     private val client = OkHttpClient.Builder().pingInterval(15, TimeUnit.SECONDS).build()
@@ -108,6 +112,7 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onOpen(webSocket: WebSocket, response: Response) = ui(webSocket) {
             connected = true; connState = "Đã kết nối PC"
+            openWhenConnected?.let { editor.open(it); openWhenConnected = null }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) = ui(webSocket) {
@@ -115,9 +120,10 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
             when (val t = m.optString("t")) {
                 "status" -> {
                     uploading = m.optBoolean("uploading")
+                    compiling = m.optString("task") == "compile"
                     comOpen = m.optBoolean("open") && !uploading
                     val port = if (m.isNull("port")) "COM ?" else m.optString("port")
-                    val state = if (uploading) "đang nạp" else if (comOpen) "mở" else "đóng"
+                    val state = if (uploading) "đang nạp" else if (compiling) "đang kiểm tra" else if (comOpen) "mở" else "đóng"
                     comStatus = "$port · $state · ${m.optInt("baud")}"
                     m.optJSONArray("sketches")?.let { a -> sketches = List(a.length()) { a.getString(it) } }
                 }
@@ -130,7 +136,13 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
                     val ts = m.optLong("ts")
                     if (ts != 0L && ts <= lastTs) return@ui
                     if (ts != 0L) lastTs = ts
-                    add(t, m.optString("s"))
+                    when (t) {
+                        "diag.clear" -> editor.onDiagClear(m.optString("sketch"))
+                        "diag" -> { editor.onDiag(m); add("diag", m.optString("s")) }
+                        // Co loi trong sketch dang mo -> quay ve tab Code, nhay toi loi dau.
+                        "diag.done" -> if (editor.onDiagDone(m)) showCode = true
+                        else -> add(t, m.optString("s"))
+                    }
                 }
             }
         }
