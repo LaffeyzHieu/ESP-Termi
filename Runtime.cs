@@ -54,6 +54,8 @@ sealed class Runtime : IAsyncDisposable
 
         hub.OnSend = bridge.WriteLine;
         hub.OnUpload = uploader.Request;
+        var store = new SketchStore(uploader.SketchDir);
+        hub.OnRequest = (t, root) => HandleSketchRequest(t, root, store, uploader, hub);
         uploader.BusyChanged += hub.PublishStatus;
         hub.StatusProvider = () => new
         {
@@ -99,6 +101,40 @@ sealed class Runtime : IAsyncDisposable
         await app.StartAsync();
         bridge.Start();
         return new Runtime { Bridge = bridge, Hub = hub, Uploader = uploader, Settings = settings, Web = app, Opt = opt };
+    }
+
+    /// <summary>Doc / luu sketch nhieu file tu dien thoai (sua code tren dien thoai roi nap).</summary>
+    static object? HandleSketchRequest(string t, System.Text.Json.JsonElement root, SketchStore store, Uploader uploader, Hub hub)
+    {
+        var name = root.TryGetProperty("name", out var n) ? n.GetString() : null;
+        switch (t)
+        {
+            case "sketch.get":
+                var files = store.Get(name ?? "");
+                return new
+                {
+                    t = "sketch", name, ok = files != null,
+                    error = files == null ? $"Không có sketch '{name}'" : null,
+                    files = (files ?? []).Select(f => new { path = f.Path, content = f.Content }),
+                };
+
+            case "sketch.save":
+                var list = root.TryGetProperty("files", out var fs) && fs.ValueKind == System.Text.Json.JsonValueKind.Array
+                    ? fs.EnumerateArray().Select(f => new SketchFile(
+                        f.TryGetProperty("path", out var p) ? p.GetString() ?? "" : "",
+                        f.TryGetProperty("content", out var c) ? c.GetString() ?? "" : "")).ToList()
+                    : [];
+                var err = uploader.Busy ? "Đang nạp, chờ nạp xong rồi lưu" : store.Save(name, list);
+                if (err == null)
+                {
+                    hub.PublishSys($"Đã lưu sketch '{name}' ({list.Count} file)");
+                    hub.PublishStatus(); // danh sach sketch co the vua them ten moi
+                    if (root.TryGetProperty("upload", out var u) && u.ValueKind == System.Text.Json.JsonValueKind.True)
+                        uploader.Request(name);
+                }
+                return new { t = "sketch.saved", name, ok = err == null, error = err };
+        }
+        return null;
     }
 
     /// <summary>IP IPv4 cua cac card mang dang chay va co gateway.</summary>

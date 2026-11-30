@@ -14,6 +14,8 @@ namespace EspRemoteFlash;
 ///   PC -> client: {t:"line"|"sys"|"tx"|"build", s, ts}
 ///                 {t:"status", port, open, baud, clients, uploading, sketches:[...]}
 ///   client -> PC: {t:"send", s} | {t:"upload", sketch}
+///                 {t:"sketch.get", name}                       -> {t:"sketch", name, files:[{path, content}]}
+///                 {t:"sketch.save", name, files:[...], upload}  -> {t:"sketch.saved", name, ok, error}
 /// </summary>
 sealed class Hub
 {
@@ -31,6 +33,10 @@ sealed class Hub
     public Func<object>? StatusProvider { get; set; }
     /// <summary>Client bam Nap: ten sketch trong thu muc sketches\.</summary>
     public Action<string?>? OnUpload { get; set; }
+    /// <summary>Yeu cau "sketch.*": tra ve object gui lai rieng cho client do (null = khong tra loi).</summary>
+    public Func<string, JsonElement, object?>? OnRequest { get; set; }
+
+    const int MaxMessageBytes = 4 * 1024 * 1024;
 
     static long Now => DateTimeOffset.Now.ToUnixTimeMilliseconds();
 
@@ -84,6 +90,7 @@ sealed class Hub
                 var r = await ws.ReceiveAsync(buf, ct);
                 if (r.MessageType == WebSocketMessageType.Close) break;
                 msg.Write(buf, 0, r.Count);
+                if (msg.Length > MaxMessageBytes) break; // tin qua lon (> 4 MB): ngat ket noi
                 if (!r.EndOfMessage) continue;
                 HandleClientMessage(Encoding.UTF8.GetString(msg.ToArray()), queue);
                 msg.SetLength(0);
@@ -104,14 +111,26 @@ sealed class Hub
     void HandleClientMessage(string text, Channel<string> self)
     {
         string? t = null, s = null, sketch = null;
+        JsonDocument doc;
         try
         {
-            using var doc = JsonDocument.Parse(text);
+            doc = JsonDocument.Parse(text);
             t = doc.RootElement.GetProperty("t").GetString();
             s = doc.RootElement.TryGetProperty("s", out var sv) ? sv.GetString() : null;
             sketch = doc.RootElement.TryGetProperty("sketch", out var kv) ? kv.GetString() : null;
         }
         catch { return; }
+        using var _ = doc;
+
+        // Yeu cau co tra loi rieng (vd sketch.get / sketch.save): chi gui lai cho client da hoi.
+        if (t != null && t.StartsWith("sketch.") && OnRequest != null)
+        {
+            object? reply;
+            try { reply = OnRequest(t, doc.RootElement); }
+            catch (Exception ex) { reply = new { t = t + ".error", error = ex.Message }; }
+            if (reply != null) self.Writer.TryWrite(JsonSerializer.Serialize(reply));
+            return;
+        }
 
         if (t == "upload")
         {

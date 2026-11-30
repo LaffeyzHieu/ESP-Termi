@@ -75,6 +75,8 @@ sealed partial class Uploader
         if (File.Exists(cfg)) args.AddRange(["--config-file", cfg]); // dung chung core/thu vien voi Arduino IDE
         args.AddRange(["compile", "--upload", "-p", port, "--fqbn", _opt.Fqbn, Path.Combine(SketchDir, name)]);
 
+        // arduino-cli khong in gi trong luc compile -> bao truoc de khoi tuong bi treo.
+        _hub.PublishSys("Đang compile... (sketch mới / vừa sửa nhiều có thể mất 1–3 phút)");
         var sw = Stopwatch.StartNew();
         int code = await RunCliAsync(cli, args);
         if (code == 0)

@@ -33,33 +33,92 @@ static class SelfTest
         var lines = new List<string>();
         var sys = new List<string>();
         var all = new List<string>();
+        var replies = new List<JsonElement>();   // tra loi rieng: sketch / sketch.saved
+        var gate = new object();
+
+        // Doc nen ca tin (ghep nhieu frame): huy ReceiveAsync giua chung se lam ClientWebSocket dong luon.
+        _ = Task.Run(async () =>
+        {
+            var buf = new byte[65536];
+            var ms = new MemoryStream();
+            try
+            {
+                while (ws.State == WebSocketState.Open)
+                {
+                    var r = await ws.ReceiveAsync(buf, CancellationToken.None);
+                    if (r.MessageType == WebSocketMessageType.Close) break;
+                    ms.Write(buf, 0, r.Count);
+                    if (!r.EndOfMessage) continue;
+                    var json = Encoding.UTF8.GetString(ms.ToArray());
+                    ms.SetLength(0);
+                    var root = JsonDocument.Parse(json).RootElement.Clone();
+                    var t = root.GetProperty("t").GetString();
+                    var s = root.TryGetProperty("s", out var sv) ? sv.GetString() : json.Length > 200 ? json[..200] + "…" : json;
+                    lock (gate)
+                    {
+                        all.Add($"[{t}] {s}");
+                        if (t == "line") lines.Add(s ?? "");
+                        if (t == "sys") sys.Add(s ?? "");
+                        if (t is "sketch" or "sketch.saved") replies.Add(root);
+                    }
+                }
+            }
+            catch { }
+        });
+
         async Task<bool> WaitFor(Func<bool> cond, int ms)
         {
             var until = DateTime.Now.AddMilliseconds(ms);
-            var buf = new byte[16384];
-            while (DateTime.Now < until && !cond())
+            while (DateTime.Now < until)
             {
-                using var cts = new CancellationTokenSource(until - DateTime.Now);
-                try
-                {
-                    var r = await ws.ReceiveAsync(buf, cts.Token);
-                    var json = Encoding.UTF8.GetString(buf, 0, r.Count);
-                    using var doc = JsonDocument.Parse(json);
-                    var t = doc.RootElement.GetProperty("t").GetString();
-                    var s = doc.RootElement.TryGetProperty("s", out var sv) ? sv.GetString() : json;
-                    all.Add($"[{t}] {s}");
-                    if (t == "line") lines.Add(s ?? "");
-                    if (t == "sys") sys.Add(s ?? "");
-                }
-                catch (OperationCanceledException) { break; }
+                lock (gate) if (cond()) return true;
+                await Task.Delay(50);
             }
-            return cond();
+            lock (gate) return cond();
         }
+
+        async Task SendJson(object o) =>
+            await ws.SendAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(o)), WebSocketMessageType.Text, true, CancellationToken.None);
+
+        // Gui yeu cau sketch.* va cho tra loi tiep theo.
+        async Task<JsonElement?> Request(object o)
+        {
+            int mark; lock (gate) mark = replies.Count;
+            await SendJson(o);
+            return await WaitFor(() => replies.Count > mark, 5000) ? replies[mark] : null;
+        }
+
+        // --- Sketch nhieu file: luu -> doc lai -> chan ten xau. Khong can ESP. ---
+        const string tmp = "ZzSelftestMulti";
+        var files = new[]
+        {
+            new { path = tmp + ".ino", content = "#include \"config.h\"\nvoid setup(){}\nvoid loop(){}\n" },
+            new { path = "config.h", content = "#pragma once\n#define X 1 // tiếng Việt có dấu\n" },
+            new { path = "src/util.cpp", content = "int util(){ return 42; }\n" },
+        };
+        var saved = await Request(new { t = "sketch.save", name = tmp, files });
+        Check(saved?.GetProperty("ok").GetBoolean() == true, $"Lưu sketch 3 file (.ino + .h + src/.cpp) {saved?.GetProperty("error")}");
+        var got = await Request(new { t = "sketch.get", name = tmp });
+        var gotFiles = got?.GetProperty("files").EnumerateArray().Select(f => (f.GetProperty("path").GetString(), f.GetProperty("content").GetString())).ToList() ?? [];
+        Check(gotFiles.Count == 3 && files.All(f => gotFiles.Contains((f.path, f.content))) && gotFiles[0].Item1 == tmp + ".ino",
+              $"Đọc lại đúng nội dung, file .ino chính đứng đầu ({gotFiles.Count} file)");
+        var saved2 = await Request(new { t = "sketch.save", name = tmp, files = files.Take(2).ToArray() });
+        Check(saved2?.GetProperty("ok").GetBoolean() == true && !File.Exists(Path.Combine(rt.Uploader.SketchDir, tmp, "src", "util.cpp")),
+              "Lưu lại thiếu 1 file -> file đó bị xoá trên PC");
+        foreach (var (bad, why) in new[] { ("../evil.h", "thoát ra ngoài bằng .."), ("C:/x.h", "đường dẫn ổ đĩa"), ("run.bat", "đuôi file lạ") })
+        {
+            var r = await Request(new { t = "sketch.save", name = tmp, files = new[] { files[0], new { path = bad, content = "x" } } });
+            Check(r?.GetProperty("ok").GetBoolean() == false, $"Chặn file '{bad}' ({why})");
+        }
+        var noMain = await Request(new { t = "sketch.save", name = tmp, files = new[] { files[1] } });
+        Check(noMain?.GetProperty("ok").GetBoolean() == false, "Chặn sketch thiếu file .ino chính");
+        var badName = await Request(new { t = "sketch.save", name = "..\\x", files });
+        Check(badName?.GetProperty("ok").GetBoolean() == false, "Chặn tên sketch '..\\x'");
+        try { Directory.Delete(Path.Combine(rt.Uploader.SketchDir, tmp), true); } catch { }
 
         Check(await WaitFor(() => lines.Count >= 3, 8000), $"Nhận log serial từ ESP ({lines.Count} dòng)");
 
-        async Task Send(string s) =>
-            await ws.SendAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { t = "send", s })), WebSocketMessageType.Text, true, CancellationToken.None);
+        Task Send(string s) => SendJson(new { t = "send", s });
 
         await Send("led on");
         Check(await WaitFor(() => lines.Contains("LED = ON"), 3000), "Gửi 'led on' -> ESP trả 'LED = ON'");
@@ -71,7 +130,7 @@ static class SelfTest
             // Buoc 3: nap that qua WebSocket, roi kiem tra cong mo lai va ESP chay code moi.
             int lineMark = lines.Count, sysMark = sys.Count;
             await ws.SendAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { t = "upload", sketch })), WebSocketMessageType.Text, true, CancellationToken.None);
-            Check(await WaitFor(() => sys.Skip(sysMark).Any(x => x.StartsWith("Nạp xong") || x.StartsWith("Nạp lỗi")), 180_000)
+            Check(await WaitFor(() => sys.Skip(sysMark).Any(x => x.StartsWith("Nạp xong") || x.StartsWith("Nạp lỗi")), 300_000)
                   && sys.Skip(sysMark).Any(x => x.StartsWith("Nạp xong")), $"Nạp '{sketch}' qua WebSocket");
             Check(await WaitFor(() => sys.Skip(sysMark).Any(x => x.StartsWith("Đã mở")), 10_000), "Cổng COM tự mở lại sau khi nạp");
             Check(await WaitFor(() => lines.Skip(lineMark).Count(x => x.Contains("alive")) >= 2, 10_000), "ESP chạy code mới, log về lại");
@@ -80,7 +139,7 @@ static class SelfTest
         }
 
         Console.WriteLine("--- tin nhận được ---");
-        foreach (var a in all.TakeLast(o.UploadTest != null ? 40 : 12)) Console.WriteLine(a);
+        lock (gate) foreach (var a in all.TakeLast(o.UploadTest != null ? 25 : 12)) Console.WriteLine(a);
         Console.WriteLine(ok ? "SELFTEST OK" : "SELFTEST FAILED");
         return ok ? 0 : 1;
     }

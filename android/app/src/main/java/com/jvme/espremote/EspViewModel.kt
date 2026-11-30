@@ -23,13 +23,14 @@ data class LogLine(val kind: String, val text: String)
 
 /**
  * Ket noi WebSocket toi app khay tren PC. Giao thuc JSON giong het trang web test:
- *   PC -> app: {t:"line"|"sys"|"tx", s, ts} | {t:"status", port, open, baud, clients}
- *   app -> PC: {t:"send", s} | {t:"upload", sketch}
+ *   PC -> app: {t:"line"|"sys"|"tx"|"build", s, ts} | {t:"status", port, open, baud, clients, uploading, sketches}
+ *              {t:"sketch", name, files} | {t:"sketch.saved", name, ok, error}
+ *   app -> PC: {t:"send", s} | {t:"upload", sketch} | {t:"sketch.get", name} | {t:"sketch.save", name, files, upload}
  */
 class EspViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("esp", 0)
 
-    var url by mutableStateOf(prefs.getString("url", "http://192.168.1.6:8765")!!)
+    var url by mutableStateOf(prefs.getString("url", "")!!)
     var sketch by mutableStateOf(prefs.getString("sketch", "Led456")!!)
     var pin by mutableStateOf(prefs.getString("pin", "")!!)
     var connState by mutableStateOf("Chưa kết nối")
@@ -45,6 +46,11 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
     var uploading by mutableStateOf(false)
         private set
     val log = mutableStateListOf<LogLine>()
+    /** Ten cac sketch dang co trong thu muc sketches\ tren PC. */
+    var sketches by mutableStateOf(listOf<String>())
+        private set
+    var showCode by mutableStateOf(false)
+    val editor = SketchEditor(::sendJson)
 
     private val client = OkHttpClient.Builder().pingInterval(15, TimeUnit.SECONDS).build()
     private val main = Handler(Looper.getMainLooper())
@@ -74,7 +80,7 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clear() = log.clear()
 
-    private fun sendJson(o: JSONObject) {
+    fun sendJson(o: JSONObject) {
         if (ws?.send(o.toString()) != true) add("sys", "Chưa kết nối PC, chưa gửi được")
     }
 
@@ -113,6 +119,11 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
                     val port = if (m.isNull("port")) "COM ?" else m.optString("port")
                     val state = if (uploading) "đang nạp" else if (comOpen) "mở" else "đóng"
                     comStatus = "$port · $state · ${m.optInt("baud")}"
+                    m.optJSONArray("sketches")?.let { a -> sketches = List(a.length()) { a.getString(it) } }
+                }
+                "sketch", "sketch.saved", "sketch.get.error", "sketch.save.error" -> {
+                    // Luu + nap xong buoc luu -> chuyen sang tab log de xem compile / nap.
+                    if (editor.onReply(m)) showCode = false
                 }
                 else -> {
                     // Vao lai thi PC gui lai lich su: bo dong da hien roi.
