@@ -128,7 +128,7 @@ fun CodeEditor(ed: SketchEditor, modifier: Modifier, onFocus: (Boolean) -> Unit)
         vScroll.animateScrollTo((l.getLineTop(line) - padPx).toInt().coerceAtLeast(0))
         val x = l.getHorizontalPosition(ed.value.selection.start.coerceAtMost(ed.value.text.length), true)
         hScroll.animateScrollTo((x - padPx).toInt().coerceAtLeast(0))
-        runCatching { focus.requestFocus() }
+        if (ed.jumpFocus) runCatching { focus.requestFocus() }
     }
 
     BoxWithConstraints(modifier.border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), RoundedCornerShape(8.dp))) {

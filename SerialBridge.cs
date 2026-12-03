@@ -9,8 +9,23 @@ namespace EspRemoteFlash;
 /// </summary>
 sealed class SerialBridge : IDisposable
 {
-    public string? PreferredPort { get; init; }   // null = tu chon cong dau tien tim thay
-    public int Baud { get; init; } = 115200;
+    public string? PreferredPort { get; private set; }   // null = tu chon cong dau tien tim thay
+    public int Baud { get; private set; } = 115200;
+
+    public SerialBridge(string? port, int baud) { PreferredPort = port; Baud = baud; }
+
+    public static readonly int[] Bauds = [9600, 19200, 38400, 57600, 74880, 115200, 230400, 460800, 921600];
+
+    /// <summary>Doi cong / baud dang chay: dong cong hien tai, vong lap tu mo lai voi cau hinh moi.</summary>
+    public void Reconfigure(string? port, int baud)
+    {
+        PreferredPort = port;
+        Baud = baud;
+        _lastSys = null;
+        _reconfig = true;
+        lock (_lock) { if (port != null && port != CurrentPort) CurrentPort = null; try { _port?.Close(); } catch { } }
+        Report($"Đổi cấu hình: {(port ?? "tự chọn cổng")} @ {baud}");
+    }
 
     public string? CurrentPort { get; private set; }
     public bool IsOpen { get { lock (_lock) return _port?.IsOpen == true; } }
@@ -24,6 +39,7 @@ sealed class SerialBridge : IDisposable
     SerialPort? _port;
     string? _lastSys;
     volatile bool _paused;
+    volatile bool _reconfig;   // vua doi cong/baud: dong cong co chu dich, khong bao "mat ket noi"
 
     public void Start() => _ = Task.Run(() => LoopAsync(_cts.Token));
 
@@ -65,6 +81,23 @@ sealed class SerialBridge : IDisposable
         Sys?.Invoke(msg);
     }
 
+    /// <summary>Cac cong COM dang co + ten de hieu tu Device Manager (vd "USB-Enhanced-SERIAL CH343 (COM6)").</summary>
+    public static List<(string Port, string Name)> ListPorts()
+    {
+        var friendly = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var s = new System.Management.ManagementObjectSearcher("SELECT Name FROM Win32_PnPEntity WHERE Name LIKE '%(COM%'");
+            foreach (var o in s.Get())
+                if (o["Name"] is string n && System.Text.RegularExpressions.Regex.Match(n, @"\((COM\d+)\)") is { Success: true } m)
+                    friendly[m.Groups[1].Value] = n;
+        }
+        catch { }
+        return SerialPort.GetPortNames().Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => int.TryParse(p.AsSpan(3), out var k) ? k : 999)
+            .Select(p => (p, friendly.GetValueOrDefault(p, p))).ToList();
+    }
+
     string? PickPort()
     {
         var names = SerialPort.GetPortNames();
@@ -85,6 +118,7 @@ sealed class SerialBridge : IDisposable
             }
 
             var name = PickPort();
+            _reconfig = false;
             if (name == null)
             {
                 Report(PreferredPort != null ? $"Chưa thấy {PreferredPort}, chờ cắm ESP..." : "Không thấy cổng COM nào, chờ cắm ESP...");
@@ -103,8 +137,8 @@ sealed class SerialBridge : IDisposable
                 await ReadLoopAsync(p, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-            catch (Exception ex) when (!_paused) { Report($"Không mở/đọc được {name}: {ex.Message}"); }
-            catch { } // dong cong co chu dich (PauseAsync) -> khong bao loi
+            catch (Exception ex) when (!_paused && !_reconfig) { Report($"Không mở/đọc được {name}: {ex.Message}"); }
+            catch { } // dong cong co chu dich (PauseAsync / Reconfigure) -> khong bao loi
             finally
             {
                 lock (_lock) { try { _port?.Dispose(); } catch { } _port = null; }
@@ -113,6 +147,7 @@ sealed class SerialBridge : IDisposable
 
             if (ct.IsCancellationRequested) break;
             if (_paused) continue;
+            if (_reconfig) { _reconfig = false; continue; }
             Report($"Mất kết nối {name}, đang thử mở lại...");
             // Sau khi nap, ESP reset: thu lai nhanh de bat duoc log khoi dong.
             await DelayAsync(300, ct);

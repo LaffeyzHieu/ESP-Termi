@@ -12,6 +12,7 @@
 
   <ItemGroup>
     <PackageReference Include="System.IO.Ports" Version="8.0.0" />
+    <PackageReference Include="System.Management" Version="8.0.0" />
     <EmbeddedResource Include="web\index.html" LogicalName="index.html" />
     <Compile Remove="android\**" />
     <Content Remove="sketches\**;build\**;android\**" />

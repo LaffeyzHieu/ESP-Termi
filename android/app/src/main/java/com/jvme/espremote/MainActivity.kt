@@ -62,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -117,16 +118,21 @@ fun Screen(vm: EspViewModel) {
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FilterChip(!vm.showCode, { vm.showCode = false }, { Text("Điều khiển") })
-            FilterChip(vm.showCode, { vm.showCode = true }, { Text("Code") })
-            Text(
-                "${vm.connState} | ${vm.comStatus}", Modifier.weight(1f),
-                fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                color = if (vm.connected && vm.comOpen) Color(0xFF1D9E75) else MaterialTheme.colorScheme.error,
-            )
+            FilterChip(vm.tab == 0, { vm.tab = 0 }, { Text("Điều khiển") })
+            FilterChip(vm.tab == 1, { vm.tab = 1 }, { Text("Code") })
+            FilterChip(vm.tab == 2, { vm.tab = 2; if (vm.installedLibs.isEmpty()) vm.refreshInstalledLibs() }, { Text("Thư viện") })
         }
+        Text(
+            "${vm.connState} | ${vm.comStatus}",
+            fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            color = if (vm.connected && vm.comOpen) Color(0xFF1D9E75) else MaterialTheme.colorScheme.error,
+        )
 
-        if (vm.showCode) CodePane(vm) else ControlPane(vm)
+        when (vm.tab) {
+            1 -> CodePane(vm)
+            2 -> LibPane(vm)
+            else -> ControlPane(vm)
+        }
     }
 }
 
@@ -136,7 +142,34 @@ fun ControlPane(vm: EspViewModel) {
     val listState = rememberLazyListState()
     LaunchedEffect(vm.log.size) { if (vm.log.isNotEmpty()) listState.scrollToItem(vm.log.size - 1) }
 
+    var portMenu by remember { mutableStateOf(false) }
+    var baudMenu by remember { mutableStateOf(false) }
+
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Chon cong COM + baud (PC nho lai cho lan sau).
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box {
+                OutlinedButton(onClick = { portMenu = true }) {
+                    Text("Cổng: " + (vm.preferredPort ?: "Tự chọn" + (vm.currentPort?.let { " ($it)" } ?: "")) + " ▾", fontSize = 12.sp, maxLines = 1)
+                }
+                DropdownMenu(portMenu, { portMenu = false }) {
+                    DropdownMenuItem({ Text("Tự chọn cổng đầu tiên") }, { portMenu = false; vm.setSerial(null, vm.baud) })
+                    vm.ports.forEach { p ->
+                        DropdownMenuItem({ Text(p.name, fontSize = 13.sp) }, { portMenu = false; vm.setSerial(p.port, vm.baud) })
+                    }
+                    if (vm.ports.isEmpty()) DropdownMenuItem({ Text("Chưa thấy cổng nào — cắm ESP vào PC") }, { portMenu = false }, enabled = false)
+                }
+            }
+            Box {
+                OutlinedButton(onClick = { baudMenu = true }) { Text("Baud: ${vm.baud} ▾", fontSize = 12.sp) }
+                DropdownMenu(baudMenu, { baudMenu = false }) {
+                    vm.bauds.forEach { b ->
+                        DropdownMenuItem({ Text(b.toString() + if (b == vm.baud) "  ✓" else "") }, { baudMenu = false; vm.setSerial(vm.preferredPort, b) })
+                    }
+                }
+            }
+        }
+
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
             itemsIndexed(vm.log) { _, line ->
                 Text(
@@ -189,6 +222,13 @@ fun CodePane(vm: EspViewModel) {
     var ask by remember { mutableStateOf<Ask?>(null) }
     var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var editing by remember { mutableStateOf(false) }
+    var boardMenu by remember { mutableStateOf(false) }
+    var more by remember { mutableStateOf(false) }
+    // Dong ban phim = xong go: bo focus o soan, neu khong dong menu/doi tab xong ban phim lai tu bat len.
+    val focusManager = LocalFocusManager.current
+    @OptIn(ExperimentalLayoutApi::class)
+    val imeOpen = WindowInsets.isImeVisible
+    LaunchedEffect(imeOpen) { if (!imeOpen) focusManager.clearFocus() }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) ed.import(ctx.contentResolver, uris)
     }
@@ -215,12 +255,40 @@ fun CodePane(vm: EspViewModel) {
                     })
                 }
             }
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = { picker.launch(arrayOf("*/*")) }) { Text("Nhập") }
-            TextButton(
-                onClick = { ed.current?.let { f -> confirm = "Xoá file ${f.path}?" to { ed.removeCurrent() } } },
-                enabled = ed.current != null && ed.current?.path != ed.mainPath,
-            ) { Text("Xoá") }
+            // Board rieng cua sketch (luu sketch.yaml tren PC).
+            Box(Modifier.weight(1f)) {
+                val preset = vm.boards.firstOrNull { it.fqbn == ed.board }
+                val label = when {
+                    ed.board == null -> "Mặc định"
+                    preset != null -> preset.label.substringBefore(" (")
+                    else -> "Khác"
+                }
+                OutlinedButton(onClick = { boardMenu = true }, enabled = ed.name.isNotEmpty()) {
+                    Text("$label ▾", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                DropdownMenu(boardMenu, { boardMenu = false }) {
+                    DropdownMenuItem({ Text("Mặc định của PC" + if (ed.board == null) "  ✓" else "") }, { boardMenu = false; vm.setBoard(null) })
+                    vm.boards.forEach { b ->
+                        DropdownMenuItem({ Text(b.label + if (b.fqbn == ed.board) "  ✓" else "", fontSize = 13.sp) }, { boardMenu = false; vm.setBoard(b.fqbn) })
+                    }
+                    DropdownMenuItem({ Text("Khác (gõ FQBN)…") }, {
+                        boardMenu = false
+                        ask = Ask("FQBN", "vd esp32:esp32:esp32c3") { f -> vm.setBoard(f); null }
+                    })
+                }
+            }
+            Box {
+                TextButton(onClick = { more = true }) { Text("⋮", fontSize = 18.sp) }
+                DropdownMenu(more, { more = false }) {
+                    DropdownMenuItem({ Text("Nhập file từ máy") }, { more = false; picker.launch(arrayOf("*/*")) })
+                    DropdownMenuItem(
+                        { Text("Xoá file đang mở") },
+                        { more = false; ed.current?.let { f -> confirm = "Xoá file ${f.path}?" to { ed.removeCurrent() } } },
+                        enabled = ed.current != null && ed.current?.path != ed.mainPath,
+                    )
+                    DropdownMenuItem({ Text("Thư viện…") }, { more = false; vm.tab = 2 })
+                }
+            }
         }
 
         // Cac file trong sketch: cuon ngang khi nhieu file; file co loi hien so loi mau do.
@@ -238,6 +306,7 @@ fun CodePane(vm: EspViewModel) {
 
         CodeEditor(ed, Modifier.weight(1f).fillMaxWidth()) { editing = it }
         DiagList(ed)
+        MissingLibs(vm)
 
         // Chi khi ban phim dang hien moi thay nut bam bang thanh phim tat (dong ban phim -> nut hien lai du o soan con focus).
         @OptIn(ExperimentalLayoutApi::class)

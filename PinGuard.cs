@@ -10,6 +10,9 @@ namespace EspRemoteFlash;
 sealed class Settings
 {
     public string Pin { get; set; } = "";
+    /// <summary>Cong / baud chon tu dien thoai (null = tu chon cong). --port / --baud tren dong lenh duoc uu tien.</summary>
+    public string? Port { get; set; }
+    public int? Baud { get; set; }
 
     static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EspRemoteFlash");
     static string FilePath => Path.Combine(Dir, "settings.json");

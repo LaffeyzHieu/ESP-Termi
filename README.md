@@ -12,6 +12,10 @@ Nạp code và xem Serial Monitor của ESP32 **từ điện thoại**, PC làm 
 - **Báo lỗi compile**: "Kiểm tra" (compile không nạp, không cần ESP) → dòng lỗi tô đỏ, chạm lỗi để nhảy tới đúng file/dòng/cột.
 - **Editor cho màn nhỏ**: số dòng, tô màu C/C++, thanh phím `{ } ( ) ; " < > #…`, gợi ý snippet (`#in` → `#include <…>`,
   `if` → `if (…) { }`, `Serial.pr…`) và tự đóng ngoặc — bấm **space** để chọn gợi ý đang sáng. Ô soạn tắt Telex/VNI của bàn phím.
+- **Board theo từng sketch**: chọn trên điện thoại (S3 4MB / S3 N16R8 / S3 Supermini / ESP32 / FQBN tự gõ), lưu thành
+  `sketch.yaml` chuẩn arduino-cli (Arduino IDE 2 cũng đọc được).
+- **Thư viện**: tìm + cài từ điện thoại (`arduino-cli lib`). Compile báo thiếu `xyz.h` → app gợi ý đúng thư viện, bấm "Cài".
+- **Cổng COM + baud** chọn trên điện thoại (tên dễ hiểu từ Device Manager), PC nhớ cho lần sau.
 - **Mã PIN 6 số** cho mọi kết nối không phải từ chính PC (sai 5 lần → khoá IP 60 giây).
 
 ## Thư mục

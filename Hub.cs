@@ -17,6 +17,11 @@ namespace EspRemoteFlash;
 ///   client -> PC: {t:"send", s} | {t:"upload", sketch} | {t:"compile", sketch}
 ///                 {t:"sketch.get", name}                                -> {t:"sketch", name, files:[{path, content}]}
 ///                 {t:"sketch.save", name, files:[...], upload, compile}  -> {t:"sketch.saved", name, ok, error}
+///                 {t:"sketch.board", name, fqbn|null}   -> {t:"sketch.board", name, ok, error, board}
+///                 {t:"lib.search", q} -> {t:"lib.results", items}   {t:"lib.list"} -> {t:"lib.list", items}
+///                 {t:"lib.install", name} -> (sys + {t:"lib.installed", name, ok} cho moi client)
+///                 {t:"serial.config", port|null, baud} -> {t:"serial.config", ok, error}
+///   PC -> client sau compile thieu .h: {t:"lib.missing", sketch, header, candidates:[ten thu vien]}
 /// </summary>
 sealed class Hub
 {
@@ -34,8 +39,8 @@ sealed class Hub
     public Func<object>? StatusProvider { get; set; }
     /// <summary>Client bam Nap (upload=true) hoac Kiem tra (upload=false): ten sketch trong thu muc sketches\.</summary>
     public Action<string?, bool>? OnUpload { get; set; }
-    /// <summary>Yeu cau "sketch.*": tra ve object gui lai rieng cho client do (null = khong tra loi).</summary>
-    public Func<string, JsonElement, object?>? OnRequest { get; set; }
+    /// <summary>Yeu cau co dau cham ("sketch.save", "lib.search"...): tra ve object gui lai rieng cho client do (null = khong tra loi).</summary>
+    public Func<string, JsonElement, Task<object?>>? OnRequest { get; set; }
 
     const int MaxMessageBytes = 4 * 1024 * 1024;
 
@@ -135,15 +140,21 @@ sealed class Hub
             sketch = doc.RootElement.TryGetProperty("sketch", out var kv) ? kv.GetString() : null;
         }
         catch { return; }
-        using var _ = doc;
+        using var docScope = doc;
 
-        // Yeu cau co tra loi rieng (vd sketch.get / sketch.save): chi gui lai cho client da hoi.
-        if (t != null && t.StartsWith("sketch.") && OnRequest != null)
+        // Yeu cau co tra loi rieng (sketch.*, lib.*, serial.*): chi gui lai cho client da hoi.
+        // Chay nen (vd lib.search mat vai giay) de khong chan vong nhan tin cua client nay.
+        if (t != null && t.Contains('.') && OnRequest != null)
         {
-            object? reply;
-            try { reply = OnRequest(t, doc.RootElement); }
-            catch (Exception ex) { reply = new { t = t + ".error", error = ex.Message }; }
-            if (reply != null) self.Writer.TryWrite(JsonSerializer.Serialize(reply));
+            var root = doc.RootElement.Clone();
+            var req = t;
+            _ = Task.Run(async () =>
+            {
+                object? reply;
+                try { reply = await OnRequest(req, root); }
+                catch (Exception ex) { reply = new { t = req + ".error", error = ex.Message }; }
+                if (reply != null) self.Writer.TryWrite(JsonSerializer.Serialize(reply));
+            });
             return;
         }
 

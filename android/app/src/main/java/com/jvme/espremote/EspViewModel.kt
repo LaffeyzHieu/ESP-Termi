@@ -4,7 +4,9 @@ import android.app.Application
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
@@ -20,6 +22,10 @@ import java.util.concurrent.TimeUnit
 
 /** line = serial tu ESP, sys = thong bao cua PC/app, tx = lenh vua gui xuong ESP, build = log arduino-cli */
 data class LogLine(val kind: String, val text: String)
+data class PortInfo(val port: String, val name: String)
+data class BoardPreset(val id: String, val label: String, val fqbn: String)
+data class LibItem(val name: String, val version: String, val author: String, val sentence: String, val installed: String?)
+data class MissingLib(val header: String, val candidates: List<String>)
 
 /**
  * Ket noi WebSocket toi app khay tren PC. Giao thuc JSON giong het trang web test:
@@ -51,7 +57,45 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
     /** Ten cac sketch dang co trong thu muc sketches\ tren PC. */
     var sketches by mutableStateOf(listOf<String>())
         private set
-    var showCode by mutableStateOf(false)
+    /** Tab dang mo: 0 = Dieu khien, 1 = Code, 2 = Thu vien. */
+    var tab by mutableIntStateOf(0)
+    var showCode: Boolean
+        get() = tab == 1
+        set(v) { tab = if (v) 1 else 0 }
+
+    // --- Cong COM / baud (PC gui danh sach trong status) ---
+    var ports by mutableStateOf(listOf<PortInfo>())
+        private set
+    var currentPort by mutableStateOf<String?>(null)
+        private set
+    /** null = PC tu chon cong. */
+    var preferredPort by mutableStateOf<String?>(null)
+        private set
+    var baud by mutableIntStateOf(115200)
+        private set
+    var bauds by mutableStateOf(listOf(115200))
+        private set
+
+    // --- Board ---
+    var boards by mutableStateOf(listOf<BoardPreset>())
+        private set
+    var defaultFqbn by mutableStateOf("")
+        private set
+
+    // --- Thu vien ---
+    var libQuery by mutableStateOf("")
+    val libResults = mutableStateListOf<LibItem>()
+    val installedLibs = mutableStateListOf<Pair<String, String>>()
+    var libSearching by mutableStateOf(false)
+        private set
+    var libMessage by mutableStateOf("Tìm theo tên thư viện hoặc tên file .h (vd: NeoPixel, TinyGPSPlus.h)")
+        private set
+    var installingLib by mutableStateOf(false)
+        private set
+    /** Thieu file .h sau compile: sketch -> danh sach goi y. */
+    private val missingBySketch = mutableStateMapOf<String, List<MissingLib>>()
+    fun missingFor(sketch: String) = missingBySketch[sketch].orEmpty()
+
     /** Sketch can mo ngay khi ket noi xong (hook test qua adb: --es open Ten). */
     var openWhenConnected: String? = null
     val editor = SketchEditor(::sendJson)
@@ -83,6 +127,31 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clear() = log.clear()
+
+    /** port = null -> PC tu chon cong dau tien tim thay. */
+    fun setSerial(port: String?, newBaud: Int) =
+        sendJson(JSONObject().put("t", "serial.config").put("port", port ?: JSONObject.NULL).put("baud", newBaud))
+
+    /** fqbn = null -> bo cau hinh rieng, dung board mac dinh cua PC. */
+    fun setBoard(fqbn: String?) {
+        if (editor.name.isEmpty()) return
+        sendJson(JSONObject().put("t", "sketch.board").put("name", editor.name).put("fqbn", fqbn ?: JSONObject.NULL))
+    }
+
+    fun searchLibs() {
+        val q = libQuery.trim()
+        if (q.length < 2) { libMessage = "Gõ ít nhất 2 ký tự"; return }
+        libSearching = true
+        libMessage = "Đang tìm \"$q\"… (PC cần ~5–10 giây)"
+        sendJson(JSONObject().put("t", "lib.search").put("q", q))
+    }
+
+    fun refreshInstalledLibs() = sendJson(JSONObject().put("t", "lib.list"))
+
+    fun installLib(name: String) {
+        libMessage = "Đang cài $name…"
+        sendJson(JSONObject().put("t", "lib.install").put("name", name))
+    }
 
     fun sendJson(o: JSONObject) {
         if (ws?.send(o.toString()) != true) add("sys", "Chưa kết nối PC, chưa gửi được")
@@ -126,7 +195,41 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
                     val state = if (uploading) "đang nạp" else if (compiling) "đang kiểm tra" else if (comOpen) "mở" else "đóng"
                     comStatus = "$port · $state · ${m.optInt("baud")}"
                     m.optJSONArray("sketches")?.let { a -> sketches = List(a.length()) { a.getString(it) } }
+                    installingLib = m.optString("task") == "lib"
+                    currentPort = if (m.isNull("port")) null else m.optString("port")
+                    preferredPort = if (m.isNull("preferred")) null else m.optString("preferred")
+                    baud = m.optInt("baud", baud)
+                    m.optJSONArray("bauds")?.let { a -> bauds = List(a.length()) { a.getInt(it) } }
+                    m.optJSONArray("ports")?.let { a ->
+                        ports = List(a.length()) { a.getJSONObject(it).let { p -> PortInfo(p.optString("port"), p.optString("name")) } }
+                    }
+                    m.optJSONArray("boards")?.let { a ->
+                        boards = List(a.length()) { a.getJSONObject(it).let { b -> BoardPreset(b.optString("id"), b.optString("label"), b.optString("fqbn")) } }
+                    }
+                    defaultFqbn = m.optString("defaultFqbn", defaultFqbn)
                 }
+                "sketch.board" -> {
+                    if (m.optBoolean("ok")) editor.board = if (m.isNull("board")) null else m.optString("board")
+                    else add("sys", "Đổi board lỗi: " + m.optString("error"))
+                }
+                "serial.config" -> if (!m.optBoolean("ok")) add("sys", "Đổi cổng/baud lỗi: " + m.optString("error"))
+                "lib.results" -> {
+                    libSearching = false
+                    libResults.clear()
+                    if (!m.optBoolean("ok")) { libMessage = m.optString("error"); return@ui }
+                    val a = m.optJSONArray("items")
+                    for (i in 0 until (a?.length() ?: 0)) a!!.getJSONObject(i).let { o ->
+                        libResults.add(LibItem(o.optString("name"), o.optString("version"), o.optString("author"),
+                            o.optString("sentence"), if (o.isNull("installed")) null else o.optString("installed")))
+                    }
+                    libMessage = "${libResults.size} kết quả cho \"${m.optString("q")}\""
+                }
+                "lib.list" -> {
+                    installedLibs.clear()
+                    val a = m.optJSONArray("items")
+                    for (i in 0 until (a?.length() ?: 0)) a!!.getJSONObject(i).let { installedLibs.add(it.optString("name") to it.optString("version")) }
+                }
+                "lib.search.error", "lib.list.error" -> { libSearching = false; libMessage = "Lỗi: " + m.optString("error") }
                 "sketch", "sketch.saved", "sketch.get.error", "sketch.save.error" -> {
                     // Luu + nap xong buoc luu -> chuyen sang tab log de xem compile / nap.
                     if (editor.onReply(m)) showCode = false
@@ -137,7 +240,24 @@ class EspViewModel(app: Application) : AndroidViewModel(app) {
                     if (ts != 0L && ts <= lastTs) return@ui
                     if (ts != 0L) lastTs = ts
                     when (t) {
-                        "diag.clear" -> editor.onDiagClear(m.optString("sketch"))
+                        "diag.clear" -> { editor.onDiagClear(m.optString("sketch")); missingBySketch.remove(m.optString("sketch")) }
+                        "lib.missing" -> {
+                            val sk = m.optString("sketch")
+                            val c = m.optJSONArray("candidates")
+                            val item = MissingLib(m.optString("header"), List(c?.length() ?: 0) { c!!.getString(it) })
+                            missingBySketch[sk] = missingFor(sk).filter { it.header != item.header } + item
+                            add("sys", "Thiếu ${item.header}" + if (item.candidates.isNotEmpty()) " → cài: ${item.candidates.joinToString()}" else "")
+                        }
+                        "lib.installed" -> {
+                            val name = m.optString("name")
+                            if (m.optBoolean("ok")) {
+                                // Bo cac dong "thieu .h" ma thu vien vua cai giai quyet duoc.
+                                missingBySketch.keys.toList().forEach { k -> missingBySketch[k] = missingFor(k).filter { name !in it.candidates } }
+                                libResults.replaceAll { if (it.name == name) it.copy(installed = it.version) else it }
+                                libMessage = "Đã cài $name ✓ — bấm Kiểm tra lại code"
+                                refreshInstalledLibs()
+                            } else libMessage = "Cài $name lỗi — xem log tab Điều khiển"
+                        }
                         "diag" -> { editor.onDiag(m); add("diag", m.optString("s")) }
                         // Co loi trong sketch dang mo -> quay ve tab Code, nhay toi loi dau.
                         "diag.done" -> if (editor.onDiagDone(m)) showCode = true

@@ -75,21 +75,23 @@ sealed partial class Uploader
         var cfg = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".arduinoIDE", "arduino-cli.yaml");
         if (File.Exists(cfg)) args.AddRange(["--config-file", cfg]); // dung chung core/thu vien voi Arduino IDE
 
+        // Board rieng cua sketch (sketch.yaml) neu co, khong thi board mac dinh cua app.
+        var fqbn = Boards.Get(SketchDir, name) ?? _opt.Fqbn;
         string? port = null;
         if (upload)
         {
-            port = _bridge.CurrentPort ?? _opt.Port;
+            port = _bridge.CurrentPort ?? _bridge.PreferredPort;
             if (port == null) { _hub.PublishSys("Chưa có cổng COM nào, cắm ESP trước đã"); return; }
-            _hub.PublishSys($"Nạp '{name}' lên {port} ({_opt.Fqbn}) — nhả cổng COM...");
+            _hub.PublishSys($"Nạp '{name}' lên {port} ({fqbn}) — nhả cổng COM...");
             await _bridge.PauseAsync();
             args.AddRange(["compile", "--upload", "-p", port]);
         }
         else
         {
-            _hub.PublishSys($"Kiểm tra '{name}' ({_opt.Fqbn}), không nạp...");
+            _hub.PublishSys($"Kiểm tra '{name}' ({fqbn}), không nạp...");
             args.Add("compile");
         }
-        args.AddRange(["--fqbn", _opt.Fqbn, Path.Combine(SketchDir, name)]);
+        args.AddRange(["--fqbn", fqbn, Path.Combine(SketchDir, name)]);
 
         // arduino-cli khong in gi trong luc compile -> bao truoc de khoi tuong bi treo.
         _hub.PublishSys("Đang compile... (sketch mới / vừa sửa nhiều có thể mất 1–3 phút)");
@@ -100,6 +102,7 @@ sealed partial class Uploader
 
         int errors = diags.Errors;
         _hub.Publish(new { t = "diag.done", sketch = name, ok = code == 0, errors, warnings = diags.Warnings, task = upload ? "upload" : "compile", ts = Hub.Now });
+        await SuggestLibrariesAsync(name, diags.MissingHeaders);
         double secs = sw.Elapsed.TotalSeconds;
         if (upload)
         {
@@ -122,6 +125,8 @@ sealed partial class Uploader
     {
         readonly HashSet<string> _seen = [];
         public int Errors, Warnings;
+        /// <summary>"xyz.h: No such file or directory" -> "xyz.h" (de goi y cai thu vien).</summary>
+        public readonly List<string> MissingHeaders = [];
 
         public void OnLine(string line)
         {
@@ -137,12 +142,16 @@ sealed partial class Uploader
             if (!_seen.Add($"{file}:{ln}:{col}:{msg}") || _seen.Count > 100) return;
             bool err = sev != "warning";
             if (err) Errors++; else Warnings++;
+            if (MissingRx().Match(msg) is { Success: true } mh && !MissingHeaders.Contains(mh.Groups[1].Value) && MissingHeaders.Count < 5)
+                MissingHeaders.Add(mh.Groups[1].Value);
             up._hub.Publish(new { t = "diag", sketch = name, file, line = ln, col, sev = err ? "error" : "warning", msg, s = $"{file}:{ln}:{col}: {msg}", ts = Hub.Now });
         }
     }
 
     [GeneratedRegex(@"^(?<path>.+?\.(?:ino|h|hpp|c|cpp|S)):(?<line>\d+):(?:(?<col>\d+):)?\s*(?<sev>fatal error|error|warning|note):\s*(?<msg>.*)$", RegexOptions.IgnoreCase)]
     private static partial Regex DiagRx();
+    [GeneratedRegex(@"^([A-Za-z0-9_\-./]+\.(?:h|hpp)): No such file or directory", RegexOptions.IgnoreCase)]
+    private static partial Regex MissingRx();
 
     /// <summary>Duong dan tuyet doi trong output gcc -> duong dan tuong doi trong sketch ("leds.cpp", "src/x.h"), hoac null.</summary>
     internal string? MapToSketch(string path, string name)

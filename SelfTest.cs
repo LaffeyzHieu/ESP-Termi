@@ -34,7 +34,8 @@ static class SelfTest
         var sys = new List<string>();
         var all = new List<string>();
         var replies = new List<JsonElement>();   // tra loi rieng: sketch / sketch.saved
-        var diags = new List<JsonElement>();     // loi compile: diag / diag.done
+        var diags = new List<JsonElement>();     // loi compile: diag / diag.done / lib.missing
+        JsonElement? lastStatus = null;
         var gate = new object();
 
         // Doc nen ca tin (ghep nhieu frame): huy ReceiveAsync giua chung se lam ClientWebSocket dong luon.
@@ -60,8 +61,9 @@ static class SelfTest
                         all.Add($"[{t}] {s}");
                         if (t == "line") lines.Add(s ?? "");
                         if (t == "sys") sys.Add(s ?? "");
-                        if (t is "sketch" or "sketch.saved") replies.Add(root);
-                        if (t is "diag" or "diag.done") diags.Add(root);
+                        if (t is "sketch" or "sketch.saved" or "sketch.board" or "lib.results" or "lib.list" or "serial.config") replies.Add(root);
+                        if (t is "diag" or "diag.done" or "lib.missing") diags.Add(root);
+                        if (t == "status") lastStatus = root;
                     }
                 }
             }
@@ -83,11 +85,11 @@ static class SelfTest
             await ws.SendAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(o)), WebSocketMessageType.Text, true, CancellationToken.None);
 
         // Gui yeu cau sketch.* va cho tra loi tiep theo.
-        async Task<JsonElement?> Request(object o)
+        async Task<JsonElement?> Request(object o, int timeoutMs = 5000)
         {
             int mark; lock (gate) mark = replies.Count;
             await SendJson(o);
-            return await WaitFor(() => replies.Count > mark, 5000) ? replies[mark] : null;
+            return await WaitFor(() => replies.Count > mark, timeoutMs) ? replies[mark] : null;
         }
 
         // --- Sketch nhieu file: luu -> doc lai -> chan ten xau. Khong can ESP. ---
@@ -116,7 +118,51 @@ static class SelfTest
         Check(noMain?.GetProperty("ok").GetBoolean() == false, "Chặn sketch thiếu file .ino chính");
         var badName = await Request(new { t = "sketch.save", name = "..\\x", files });
         Check(badName?.GetProperty("ok").GetBoolean() == false, "Chặn tên sketch '..\\x'");
+        // --- Board theo sketch (sketch.yaml) ---
+        var n16 = Boards.Presets.First(b => b.Id == "s3-n16r8").Fqbn;
+        var sb = await Request(new { t = "sketch.board", name = tmp, fqbn = n16 });
+        var yaml = Path.Combine(rt.Uploader.SketchDir, tmp, "sketch.yaml");
+        Check(sb?.GetProperty("ok").GetBoolean() == true && File.Exists(yaml) && File.ReadAllText(yaml).Contains("default_fqbn: " + n16),
+              "Chọn board N16R8 -> ghi sketch.yaml");
+        var g2 = await Request(new { t = "sketch.get", name = tmp });
+        Check(g2?.GetProperty("board").GetString() == n16, "sketch.get trả về đúng board");
+        await Request(new { t = "sketch.save", name = tmp, files = files.Take(2).ToArray() });
+        Check(File.Exists(yaml), "Lưu lại code không xoá sketch.yaml");
+        var badB = await Request(new { t = "sketch.board", name = tmp, fqbn = "esp32:esp32:esp32s3;calc" });
+        Check(badB?.GetProperty("ok").GetBoolean() == false, "Chặn FQBN có ký tự lạ");
+        await Request(new { t = "sketch.board", name = tmp, fqbn = (string?)null });
+        Check(!File.Exists(yaml), "Bỏ chọn board -> xoá sketch.yaml (về mặc định)");
         try { Directory.Delete(Path.Combine(rt.Uploader.SketchDir, tmp), true); } catch { }
+
+        // --- Thu vien: tim kiem ---
+        var swLib = System.Diagnostics.Stopwatch.StartNew();
+        var lr = await Request(new { t = "lib.search", q = "NeoPixel" }, 60_000);
+        Console.WriteLine($"INFO  lib.search mất {swLib.Elapsed.TotalSeconds:0.0}s");
+        var libItems = lr?.GetProperty("items").EnumerateArray().ToList() ?? [];
+        Check(libItems.Any(i => i.GetProperty("name").GetString() == "Adafruit NeoPixel"
+                && i.GetProperty("includes").EnumerateArray().Any(x => x.GetString() == "Adafruit_NeoPixel.h")),
+              $"Tìm thư viện 'NeoPixel' ({libItems.Count} kết quả, có Adafruit NeoPixel + header)");
+        var ll = await Request(new { t = "lib.list" }, 60_000);
+        var installedLibs = ll?.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("name").GetString()).ToList() ?? [];
+        Check(installedLibs.Count > 0, $"Liệt kê thư viện đã cài ({installedLibs.Count})");
+
+        // --- Thieu .h -> goi y thu vien; dong thoi kiem tra compile dung board rieng cua sketch ---
+        if (installedLibs.Contains("TinyGPSPlus")) Console.WriteLine("INFO  bỏ qua test thiếu thư viện: máy đã cài TinyGPSPlus");
+        else
+        {
+            const string libSk = "ZzSelftestLib";
+            await Request(new { t = "sketch.save", name = libSk, files = new[] { new { path = libSk + ".ino", content = "#include <TinyGPSPlus.h>\nvoid setup() {}\nvoid loop() {}\n" } } });
+            await Request(new { t = "sketch.board", name = libSk, fqbn = n16 });
+            int lm; int sm; lock (gate) { lm = diags.Count; sm = sys.Count; }
+            await Request(new { t = "sketch.save", name = libSk, files = new[] { new { path = libSk + ".ino", content = "#include <TinyGPSPlus.h>\nvoid setup() {}\nvoid loop() {}\n" } }, compile = true });
+            bool gotMiss = await WaitFor(() => diags.Skip(lm).Any(d => d.GetProperty("t").GetString() == "lib.missing"), 300_000);
+            JsonElement? miss; lock (gate) miss = diags.Skip(lm).Cast<JsonElement?>().FirstOrDefault(d => d!.Value.GetProperty("t").GetString() == "lib.missing");
+            var cands = miss?.GetProperty("candidates").EnumerateArray().Select(x => x.GetString()).ToList() ?? [];
+            Console.WriteLine($"INFO  thiếu {miss?.GetProperty("header").GetString()} -> gợi ý: {string.Join(", ", cands)}");
+            Check(gotMiss && miss?.GetProperty("header").GetString() == "TinyGPSPlus.h" && cands.Contains("TinyGPSPlus"), "Thiếu TinyGPSPlus.h -> gợi ý cài 'TinyGPSPlus'");
+            lock (gate) Check(sys.Skip(sm).Any(x => x.Contains("PSRAM=opi")), "Compile dùng board riêng của sketch (N16R8)");
+            try { Directory.Delete(Path.Combine(rt.Uploader.SketchDir, libSk), true); } catch { }
+        }
 
         // --- Loi compile: sketch co y sai o .ino (dong 4) va bad.cpp (dong 2) -> dung file + dong. Khong can ESP. ---
         const string errSk = "ZzSelftestErr";
@@ -146,6 +192,27 @@ static class SelfTest
         Check(await WaitFor(() => lines.Contains("LED = ON"), 3000), "Gửi 'led on' -> ESP trả 'LED = ON'");
         await Send("blink");
         Check(await WaitFor(() => lines.Contains("LED = BLINK"), 3000), "Gửi 'blink' -> ESP trả 'LED = BLINK'");
+
+        // --- Doi cong / baud: 9600 (sai baud) roi ve 115200 -> log binh thuong tro lai. Tra cau hinh cu ve sau test. ---
+        JsonElement? st; lock (gate) st = lastStatus;
+        var curPort = st?.GetProperty("port").GetString();
+        var portsN = st?.GetProperty("ports").EnumerateArray().Count() ?? 0;
+        Check(portsN > 0 && st?.GetProperty("bauds").EnumerateArray().Any(b => b.GetInt32() == 115200) == true,
+              $"Status có danh sách cổng ({portsN}) + baud");
+        if (curPort != null)
+        {
+            var oldPref = st?.GetProperty("preferred").GetString();
+            var oldBaud = st?.GetProperty("baud").GetInt32() ?? 115200;
+            int sysMark2; lock (gate) sysMark2 = sys.Count;
+            var c1 = await Request(new { t = "serial.config", port = curPort, baud = 9600 });
+            Check(c1?.GetProperty("ok").GetBoolean() == true && await WaitFor(() => sys.Skip(sysMark2).Any(x => x == $"Đã mở {curPort} @ 9600"), 5000),
+                  $"Đổi sang {curPort} @ 9600");
+            int lineMark2; lock (gate) lineMark2 = lines.Count;
+            await Request(new { t = "serial.config", port = oldPref, baud = oldBaud });
+            Check(await WaitFor(() => lines.Skip(lineMark2).Any(x => x.Contains("alive")), 6000), $"Về lại @ {oldBaud}: log đọc được bình thường");
+            var cBad = await Request(new { t = "serial.config", port = "COM1;x", baud = 115200 });
+            Check(cBad?.GetProperty("ok").GetBoolean() == false, "Chặn tên cổng lạ");
+        }
 
         if (o.UploadTest is { } sketch)
         {

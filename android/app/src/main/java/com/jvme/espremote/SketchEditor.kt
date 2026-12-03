@@ -39,6 +39,8 @@ class SketchEditor(private val send: (JSONObject) -> Unit) {
         private set
     var busy by mutableStateOf(false)
         private set
+    /** FQBN rieng cua sketch (sketch.yaml tren PC); null = dung board mac dinh cua PC. */
+    var board by mutableStateOf<String?>(null)
 
     val diags = mutableStateListOf<Diag>()
     /** Moi lan tang -> Editor cuon toi dong scrollLine (1-based). */
@@ -147,11 +149,17 @@ class SketchEditor(private val send: (JSONObject) -> Unit) {
             m.optBoolean("ok") -> if (task == "Kiểm tra") "Kiểm tra: không có lỗi ✓" else "Compile ổn, đã nạp ✓"
             else -> "$task lỗi (không phải lỗi code, xem log)"
         }
-        if (errors > 0) diags.firstOrNull { it.error }?.let { jump(it) }
+        // Tu nhay toi loi dau: chi cuon toi, khong bat ban phim (man nho, ban phim che mat nua man hinh).
+        if (errors > 0) diags.firstOrNull { it.error }?.let { jump(it, focus = false) }
         return errors > 0
     }
 
-    fun jump(d: Diag) {
+    /** Lan nhay gan nhat co can focus o soan (mo ban phim) khong. */
+    var jumpFocus = true
+        private set
+
+    fun jump(d: Diag, focus: Boolean = true) {
+        jumpFocus = focus
         val i = files.indexOfFirst { it.path == d.file }
         if (i < 0) return
         if (i != index) select(i)
@@ -178,6 +186,7 @@ class SketchEditor(private val send: (JSONObject) -> Unit) {
         name = n
         files.clear()
         files.add(EditFile("$n.ino", "void setup() {\n  Serial.begin(115200);\n}\n\nvoid loop() {\n}\n"))
+        board = null
         showDiagsOf(n)
         select(0)
         dirty = true
@@ -259,6 +268,7 @@ class SketchEditor(private val send: (JSONObject) -> Unit) {
                 files.clear()
                 val arr = m.optJSONArray("files") ?: JSONArray()
                 for (i in 0 until arr.length()) arr.getJSONObject(i).let { files.add(EditFile(it.optString("path"), it.optString("content"))) }
+                board = if (m.isNull("board")) null else m.optString("board")
                 showDiagsOf(name)
                 select(0)
                 dirty = false
